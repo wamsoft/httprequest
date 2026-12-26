@@ -14,8 +14,6 @@ using namespace std;
 #define CTYPE_URLENCODED _T("application/x-www-form-urlencoded")
 
 // エンコーディング名からコードページを取得
-extern void initEncoding();
-extern void doneEncoding();
 extern int getEncoding(const wchar_t *encoding);
 extern UINT getWCToMBLen(int enc, const wchar_t *wc, UINT wclen);
 extern void convWCToMB(int enc, const wchar_t *wc, UINT *wclen, char *mb, UINT *mblen);
@@ -781,6 +779,3 @@ NCB_REGISTER_CLASS(HttpRequest) {
 	RawCallback(TJS_W("encodeBase64"), &Class::encodeBase64, 0);
 	RawCallback(TJS_W("decodeBase64"), &Class::decodeBase64, 0);
 }
-
-NCB_PRE_REGIST_CALLBACK(initEncoding);
-NCB_POST_UNREGIST_CALLBACK(doneEncoding);
