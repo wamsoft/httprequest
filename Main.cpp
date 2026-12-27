@@ -1,6 +1,7 @@
 #include "HttpConnection.h"
 #include "ncbind.hpp"
 #include <vector>
+#include <set>
 using namespace std;
 #include <process.h>
 
@@ -22,6 +23,14 @@ extern void convMBToWC(int enc, const char *mb, UINT *mblen, wchar_t *wc, UINT *
 
 // カウンタ
 static std::map<iTJSDispatch2 *, int> sRefCount;
+
+class HttpRequest;
+
+// 生きているインスタンス。破棄後に届いた通知を捨てるために使う
+static std::set<HttpRequest *> sInstances;
+
+// 最後に割り当てたリクエストの通し番号
+static WORD sLastSerial = 0;
 
 /**
  * HttpRequest クラス
@@ -48,12 +57,13 @@ public:
 		 : objthis(objthis), window(window), http(agentName, cert),
 		   threadHandle(NULL), canceled(false),
 		   outputStream(NULL), outputLength(0), inputStream(NULL), inputLength(0),
-		   readyState(READYSTATE_UNINITIALIZED), statusCode(0)
+		   readyState(READYSTATE_UNINITIALIZED), statusCode(0), serial(0)
 	{
 		window->AddRef();
         if (sRefCount[window]++ == 0) {
           setReceiver(true);
         }
+		sInstances.insert(this);
 	}
 	
 	/**
@@ -61,6 +71,7 @@ public:
 	 */
 	~HttpRequest() {
 		abort();
+		sInstances.erase(this);
         if (--sRefCount[window] <= 0) {
           setReceiver(false);
           sRefCount.erase(window);
@@ -78,6 +89,7 @@ public:
 	 */
 	void _open(const tjs_char *method, const tjs_char *url, const tjs_char *userName, const tjs_char *password) {
 		abort();
+		discardNotify();
 		if (http.open(method, url, userName, password)) {
 			onReadyStateChange(READYSTATE_OPEN);
 		} else {
@@ -158,6 +170,13 @@ public:
             tTJSVariant val = tjs_int64(inputLength);
             ttstr len(val);
 			http.addHeader(_T("Content-Length"), len.c_str());
+		}
+		// 通知先。通信スレッドから本体のオブジェクトに触ると、停止待ち中の
+		// メインスレッドと競合しうるので、ここで取得しておく
+		{
+			tTJSVariant val;
+			window->PropGet(0, TJS_W("HWND"), NULL, &val, objthis);
+			hwnd = reinterpret_cast<HWND>((tjs_int64)(val));
 		}
 	    if (async) {
 		    startThread();
@@ -458,6 +477,39 @@ protected:
 		}
 	}
 
+	static ttstr &readyStateEventName() {
+		static ttstr eventName(TJS_W("onReadyStateChange"));
+		return eventName;
+	}
+
+	static ttstr &progressEventName() {
+		static ttstr eventName(TJS_W("onProgress"));
+		return eventName;
+	}
+
+	/**
+	 * 前のリクエストの通知のうち、まだ届いていないものを無効にする。
+	 * 残しておくと次のリクエストの完了と取り違え、通信中のスレッドを止めてしまう。
+	 * スレッドが止まっている状態で呼ぶこと。
+	 */
+	void discardNotify() {
+		// ウインドウメッセージの分: 通し番号が変わるので受信時に捨てられる
+		if (++sLastSerial == 0) ++sLastSerial;
+		serial = sLastSerial;
+		// 吉里吉里のイベントキューの分
+		TVPCancelEvents(objthis, objthis, readyStateEventName());
+		TVPCancelEvents(objthis, objthis, progressEventName());
+	}
+
+	/**
+	 * 通信スレッドからメインスレッドへの通知
+	 * @param msg メッセージコード
+	 * @param value 値 (16bit)。上位 16bit には通し番号を入れる
+	 */
+	void postNotify(UINT msg, int value) {
+		::PostMessage(hwnd, msg, (WPARAM)this, (LPARAM)MAKELONG(value, serial));
+	}
+
 	/**
 	 * readyState が変化した場合のイベント処理
 	 * @param readyState 新しいステート
@@ -468,8 +520,7 @@ protected:
 			stopThread();
 		}
 		tTJSVariant param(readyState);
-		static ttstr eventName(TJS_W("onReadyStateChange"));
-		TVPPostEvent(objthis, objthis, eventName, 0, TVP_EPT_POST, 1, &param);
+		TVPPostEvent(objthis, objthis, readyStateEventName(), 0, TVP_EPT_POST, 1, &param);
 	}
 	
 	/**
@@ -481,8 +532,7 @@ protected:
 		tTJSVariant params[2];
 		params[0] = upload;
 		params[1] = percent;
-		static ttstr eventName(TJS_W("onProgress"));
-		TVPPostEvent(objthis, objthis, eventName, 0, TVP_EPT_POST, 2, params);
+		TVPPostEvent(objthis, objthis, progressEventName(), 0, TVP_EPT_POST, 2, params);
 	}
 	
 	// ユーザメッセージレシーバの登録/解除
@@ -500,17 +550,20 @@ protected:
 	 * イベント受信処理
 	 */
 	static bool __stdcall receiver(void *userdata, tTVPWindowMessage *Message) {
-        HttpRequest *self = (HttpRequest*)Message->WParam;
-		switch (Message->Msg) {
-		case WM_HTTP_READYSTATE:
-          self->onReadyStateChange((ReadyState)Message->LParam);
-          return true;
-		case WM_HTTP_PROGRESS:
-          int lparam = (int)Message->LParam;
-          self->onProgress((lparam & 0x8000)!=0, tjs_real(lparam & 0x7fff) / 100.0);
-          return true;
+		if (Message->Msg != WM_HTTP_READYSTATE && Message->Msg != WM_HTTP_PROGRESS) {
+			return false;
 		}
-		return false;
+		HttpRequest *self = (HttpRequest*)Message->WParam;
+		if (sInstances.find(self) == sInstances.end() || self->serial != HIWORD(Message->LParam)) {
+			return true; // 破棄済み、または前のリクエストの通知
+		}
+		int value = LOWORD(Message->LParam);
+		if (Message->Msg == WM_HTTP_READYSTATE) {
+			self->onReadyStateChange((ReadyState)value);
+		} else {
+			self->onProgress((value & 0x8000)!=0, tjs_real(value & 0x7fff) / 100.0);
+		}
+		return true;
 	}
 
 	// -----------------------------------------------
@@ -561,7 +614,7 @@ protected:
 			inputSize += size;
 		    if (async) {
 			  int bp = (inputLength > 0) ? (DWORDLONG)inputSize * 10000 / inputLength : 0;
-			  ::PostMessage(hwnd, WM_HTTP_PROGRESS, (WPARAM)this, 0x8000 | bp);
+			  postNotify(WM_HTTP_PROGRESS, 0x8000 | bp);
 			}
 		}
 		return !canceled;
@@ -616,7 +669,7 @@ protected:
 		outputSize += size;
 	    if (async) {
 		  int bp = (outputLength > 0) ? (DWORDLONG)outputSize * 10000 / outputLength : 0;
-		  ::PostMessage(hwnd, WM_HTTP_PROGRESS, (WPARAM)this, bp);
+		  postNotify(WM_HTTP_PROGRESS, bp);
 		}
 		return !canceled;
 	}
@@ -645,13 +698,7 @@ protected:
 	 */
 	void threadMain(bool async=true) {
 
-		{
-			tTJSVariant val;
-			window->PropGet(0, TJS_W("HWND"), NULL, &val, objthis);
-			hwnd = reinterpret_cast<HWND>((tjs_int64)(val));
-		}
-
-	    if (async) ::PostMessage(hwnd, WM_HTTP_READYSTATE, (WPARAM)this, (LPARAM)READYSTATE_SENT);
+	    if (async) postNotify(WM_HTTP_READYSTATE, READYSTATE_SENT);
 		inputSize = 0;
 		int errorCode;
 		if (canceled) {
@@ -667,7 +714,7 @@ protected:
 					http.queryInfo();
 					outputSize = 0;
 					outputLength = http.getContentLength();
-					if (async) ::PostMessage(hwnd, WM_HTTP_READYSTATE, (WPARAM)this, (LPARAM)READYSTATE_RECEIVING);
+					if (async) postNotify(WM_HTTP_READYSTATE, READYSTATE_RECEIVING);
 				    if ((errorCode = http.response(async ? downloadCallback : downloadCallbackSync, (void*)this)) == HttpConnection::ERROR_NONE) {
 						closeOutput();
 					} else {
@@ -692,7 +739,7 @@ protected:
 			statusText = http.getErrorMessage();
 			break;
 		}
-		if (async) ::PostMessage(hwnd, WM_HTTP_READYSTATE, (WPARAM)this, (LPARAM)READYSTATE_LOADED);
+		if (async) postNotify(WM_HTTP_READYSTATE, READYSTATE_LOADED);
 	}
 
 	// 実行スレッド
@@ -745,6 +792,7 @@ private:
 
 	int readyState;
 	int statusCode; ///< HTTPステータスコード
+	WORD serial; ///< 現在のリクエストの通し番号
 	ttstr statusText; ///< HTTPステータステキスト
 };
 
