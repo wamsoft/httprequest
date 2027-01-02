@@ -48,7 +48,19 @@ class HttpRequest {
 	 * @throw "already running" 既に送信中
 	 * @throw "saveStorage open failed" 保存先ファイルが開けなかった場合
 	 */
-	function send(data=void, storeStorage=void);
+	function send(data=void, storeStorage=void);
+
+	/**
+	 * リクエストの送信 (同期版)。送受信が終わるまで戻りません。
+	 * @description エラー時も例外は発生しませんので、返り値か status で判定してください。
+	 * @param data 送信するデータ。send と同じです
+	 * @param storeStorage レスポンス保存先ファイル。send と同じです
+	 * @return HTTPステータスコード (status と同じ値)
+	 * @throw "not open" openされていない
+	 * @throw "already running" 既に送信中
+	 * @throw "saveStorage open failed" 保存先ファイルが開けなかった場合
+	 */
+	function sendSync(data=void, storeStorage=void);
 	
 	/**
 	 * リクエストの送信。送受信は非同期実行されます。
@@ -60,7 +72,20 @@ class HttpRequest {
 	 * @throw "sendStorage open failed" 送信ファイルが開けなかった場合
 	 * @throw "saveStorage open failed" 保存先ファイルが開けなかった場合
 	 */
-	function sendStorage(storage, storeStorage=void);
+	function sendStorage(storage, storeStorage=void);
+
+	/**
+	 * ファイルを送信するリクエスト (同期版)。送受信が終わるまで戻りません。
+	 * @description エラー時も例外は発生しませんので、返り値か status で判定してください。
+	 * @param storage 送信するファイルデータ
+	 * @param storeStorage レスポンス保存先ファイル。send と同じです
+	 * @return HTTPステータスコード (status と同じ値)
+	 * @throw "not open" openされていない
+	 * @throw "already running" 既に送信中
+	 * @throw "sendStorage open failed" 送信ファイルが開けなかった場合
+	 * @throw "saveStorage open failed" 保存先ファイルが開けなかった場合
+	 */
+	function sendStorageSync(storage, storeStorage=void);
 	
 	/**
 	 * 現在実行中の送受信のキャンセル
@@ -162,5 +187,24 @@ class HttpRequest {
 	 * @param upload 送信中は true
 	 * @param percent 進捗状態(0〜100%)
 	 */
-	function onProgress(upload, percent);
+	function onProgress(upload, percent);
+
+	// ------------------------------------
+	// Base64
+	// ------------------------------------
+
+	/**
+	 * Base64 へのエンコード
+	 * @param data エンコードするデータ。文字列か octet
+	 * @param encoding 文字列を渡したときに、バイト列へ直すのに使うエンコード名
+	 * @return Base64 の文字列
+	 */
+	function encodeBase64(data, encoding=void);
+
+	/**
+	 * Base64 のデコード
+	 * @param data Base64 の文字列か octet
+	 * @return デコードした octet。デコードできなかったときは void
+	 */
+	function decodeBase64(data);
 };
